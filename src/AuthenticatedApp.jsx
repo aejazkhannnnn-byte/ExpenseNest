@@ -12,8 +12,9 @@ import {
   getLocalExpenseData,
   applyExpenseData,
   loadCloudData,
-  saveCloudData,
+  saveCloudSnapshot,
 } from './cloudSync';
+import { hasSnapshotChanges, mergeExpenseSnapshots } from './cloudMerge';
 
 export default function AuthenticatedApp() {
   const [session, setSession] = useState(null);
@@ -24,6 +25,7 @@ export default function AuthenticatedApp() {
   const [choiceLoading, setChoiceLoading] = useState(false);
   const [syncStatus, setSyncStatus] = useState('Synced');
   const [error, setError] = useState('');
+  const [syncConflicts, setSyncConflicts] = useState([]);
 
   const timerRef = useRef(null);
   const sharedPreferenceSyncTimerRef = useRef(null);
@@ -37,6 +39,9 @@ export default function AuthenticatedApp() {
   const savingRef = useRef(false);
   const pendingRef = useRef(false);
   const savePromiseRef = useRef(Promise.resolve());
+  const syncBaseRef = useRef({ userId: null, data: {}, revision: 0 });
+  const applyingCloudRef = useRef(false);
+  const retryCountRef = useRef(0);
 
   const updateAccountAccessState = useCallback((state) => {
     accountAccessStateRef.current = state;
@@ -54,6 +59,23 @@ export default function AuthenticatedApp() {
     }
 
     return data === true;
+  }, []);
+
+  const applyCloudSnapshotLocally = useCallback((data) => {
+    applyingCloudRef.current = true;
+    try {
+      applyExpenseData(data);
+    } finally {
+      applyingCloudRef.current = false;
+    }
+    try {
+      const recovery = JSON.parse(data?.syncConflicts ?? '[]');
+      setSyncConflicts(Array.isArray(recovery) ? recovery : []);
+    } catch {
+      setSyncConflicts([]);
+    }
+    window.dispatchEvent(new CustomEvent('expensenest:cloud-data-updated'));
+    window.dispatchEvent(new CustomEvent('expensenest:preferences-changed'));
   }, []);
 
   const recordAppActivity = useCallback(async (userId) => {
@@ -125,6 +147,7 @@ export default function AuthenticatedApp() {
       setReady(false);
       readyRef.current = false;
       userIdRef.current = session?.user?.id ?? null;
+      syncBaseRef.current = { userId: session?.user?.id ?? null, data: {}, revision: 0 };
 
       if (!session?.user?.id) {
         updateAccountAccessState('checking');
@@ -158,15 +181,21 @@ export default function AuthenticatedApp() {
         if (!active) return;
 
         if (cloudData !== null) {
-          const syncNewerLocalPreferences = applyExpenseData(cloudData);
+          syncBaseRef.current = { userId: session.user.id, data: cloudData.data, revision: cloudData.revision };
+          const syncNewerLocalPreferences = applyExpenseData(cloudData.data);
+          try {
+            const recovery = JSON.parse(cloudData.data?.syncConflicts ?? '[]');
+            setSyncConflicts(Array.isArray(recovery) ? recovery : []);
+          } catch { setSyncConflicts([]); }
+          window.dispatchEvent(new CustomEvent('expensenest:cloud-data-updated'));
+          window.dispatchEvent(new CustomEvent('expensenest:preferences-changed'));
           readyRef.current = true;
           setReady(true);
           if (syncNewerLocalPreferences) {
-            void saveCloudData(session.user.id, getLocalExpenseData()).catch(() => {
-              // The local preference remains applied; a later app change can retry cloud sync.
-            });
+            window.setTimeout(() => syncNow(), 0);
           }
         } else {
+          syncBaseRef.current = { userId: session.user.id, data: {}, revision: 0 };
           setReady(false);
         }
       } catch (err) {
@@ -249,10 +278,33 @@ export default function AuthenticatedApp() {
     setSyncStatus('Saving...');
 
     const expenseData = getLocalExpenseData();
+    const baseline = syncBaseRef.current?.userId === userId
+      ? syncBaseRef.current
+      : { userId, data: {}, revision: 0 };
 
-    const operation = saveCloudData(userId, expenseData)
-      .then(() => {
-        setSyncStatus('All changes saved');
+    const operation = saveCloudSnapshot(userId, expenseData, baseline.data, baseline.revision)
+      .then((saved) => {
+        const latestLocal = getLocalExpenseData();
+        const settled = mergeExpenseSnapshots(expenseData, latestLocal, saved.data);
+        syncBaseRef.current = { userId, data: saved.data, revision: saved.revision };
+        retryCountRef.current = 0;
+
+        try {
+          const recovery = JSON.parse(saved.data?.syncConflicts ?? '[]');
+          setSyncConflicts(Array.isArray(recovery) ? recovery : []);
+        } catch { setSyncConflicts([]); }
+
+        if (hasSnapshotChanges(settled.data, latestLocal)) applyCloudSnapshotLocally(settled.data);
+
+        const needsFollowUp = hasSnapshotChanges(settled.data, saved.data);
+        setSyncStatus(saved.conflicts?.length || settled.conflicts.length
+          ? 'Concurrent changes recovered'
+          : 'All changes saved');
+
+        if (needsFollowUp) {
+          clearTimeout(timerRef.current);
+          timerRef.current = window.setTimeout(() => syncNow(), 120);
+        }
       })
       .catch((err) => {
         setSyncStatus('Sync failed');
@@ -260,6 +312,13 @@ export default function AuthenticatedApp() {
           'Cloud sync error: ' +
           (err?.message || 'Unknown error')
         );
+
+        if (retryCountRef.current < 5 && readyRef.current && userIdRef.current === userId) {
+          retryCountRef.current += 1;
+          const retryDelay = Math.min(1000 * (2 ** (retryCountRef.current - 1)), 16000);
+          clearTimeout(timerRef.current);
+          timerRef.current = window.setTimeout(() => syncNow(), retryDelay);
+        }
       })
       .finally(() => {
         savingRef.current = false;
@@ -272,7 +331,77 @@ export default function AuthenticatedApp() {
 
     savePromiseRef.current = operation;
     return operation;
-  }, []);
+  }, [applyCloudSnapshotLocally]);
+
+  useEffect(() => {
+    if (!ready) return undefined;
+    const retryWhenOnline = () => {
+      retryCountRef.current = 0;
+      void syncNow();
+    };
+    window.addEventListener('online', retryWhenOnline);
+    return () => window.removeEventListener('online', retryWhenOnline);
+  }, [ready, syncNow]);
+
+  // Keep other tabs and devices in step. Revisions make duplicate/out-of-order events harmless.
+  useEffect(() => {
+    const userId = session?.user?.id;
+    if (!ready || !userId) return undefined;
+
+    let active = true;
+    let remoteTimer = null;
+
+    const receiveCloudRow = (row) => {
+      if (!active || !row || row.user_id !== userId) return;
+      const revision = Number(row.revision) || 0;
+      const baseline = syncBaseRef.current?.userId === userId
+        ? syncBaseRef.current
+        : { userId, data: {}, revision: 0 };
+      if (revision <= baseline.revision) return;
+
+      const currentLocal = getLocalExpenseData();
+      const merged = mergeExpenseSnapshots(baseline.data, currentLocal, row.data ?? {});
+      syncBaseRef.current = { userId, data: row.data ?? {}, revision };
+      applyCloudSnapshotLocally(merged.data);
+
+      if (merged.conflicts.length) setSyncStatus('Concurrent changes recovered');
+      else if (hasSnapshotChanges(merged.data, row.data ?? {})) setSyncStatus('Merging changes from another device...');
+      else setSyncStatus('Updated from another device');
+
+      if (hasSnapshotChanges(merged.data, row.data ?? {})) {
+        clearTimeout(remoteTimer);
+        remoteTimer = window.setTimeout(() => syncNow(), 160);
+      }
+    };
+
+    const channel = supabase
+      .channel(`expense-data-${userId}`)
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'user_data',
+        filter: `user_id=eq.${userId}`,
+      }, (payload) => receiveCloudRow(payload.new))
+      .subscribe((status) => {
+        if (!active) return;
+        if (status === 'SUBSCRIBED') {
+          // Re-fetch after reconnect so updates missed while offline are reconciled.
+          loadCloudData(userId)
+            .then((row) => {
+              if (active && row) receiveCloudRow({ user_id: userId, ...row });
+            })
+            .catch(() => setSyncStatus('Live sync reconnecting'));
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          setSyncStatus('Live sync reconnecting');
+        }
+      });
+
+    return () => {
+      active = false;
+      clearTimeout(remoteTimer);
+      void supabase.removeChannel(channel);
+    };
+  }, [ready, session?.user?.id, applyCloudSnapshotLocally, syncNow]);
 
   // If an open admin tab changes shared preferences, persist those changes with this account's data.
   useEffect(() => {
@@ -303,7 +432,7 @@ export default function AuthenticatedApp() {
     const originalRemoveItem = Storage.prototype.removeItem;
 
     const scheduleSync = () => {
-      if (!readyRef.current) return;
+      if (!readyRef.current || applyingCloudRef.current) return;
 
       setSyncStatus('Unsaved changes');
 
@@ -347,8 +476,9 @@ export default function AuthenticatedApp() {
 
     try {
       const localData = getLocalExpenseData();
-
-      await saveCloudData(session.user.id, localData);
+      const saved = await saveCloudSnapshot(session.user.id, localData, {}, 0);
+      syncBaseRef.current = { userId: session.user.id, data: saved.data, revision: saved.revision };
+      applyCloudSnapshotLocally(saved.data);
 
       readyRef.current = true;
       setReady(true);
@@ -388,6 +518,7 @@ export default function AuthenticatedApp() {
         'expenseNestRecurringRules',
         'expenseNestSavingsGoals',
         'expenseNestCustomCategories',
+        'expenseNestSyncConflicts',
         'expenseNestTheme',
         'expenseNestCurrency',
         ...Object.values(SHARED_PREFERENCE_STORAGE_KEYS).filter((key) => !['expenseNestTheme', 'expenseNestCurrency'].includes(key)),
@@ -400,7 +531,12 @@ export default function AuthenticatedApp() {
 
       const freshData = getLocalExpenseData();
 
-      await saveCloudData(session.user.id, freshData);
+      const baseline = syncBaseRef.current?.userId === session.user.id
+        ? syncBaseRef.current
+        : { data: {}, revision: 0 };
+      const saved = await saveCloudSnapshot(session.user.id, freshData, baseline.data, baseline.revision);
+      syncBaseRef.current = { userId: session.user.id, data: saved.data, revision: saved.revision };
+      applyCloudSnapshotLocally(saved.data);
 
       readyRef.current = true;
       setReady(true);
@@ -411,6 +547,24 @@ export default function AuthenticatedApp() {
       setChoiceLoading(false);
     }
   };
+
+  function downloadSyncRecovery() {
+    if (!syncConflicts.length) return;
+    const backup = {
+      app: 'ExpenseNest',
+      type: 'concurrent-sync-recovery',
+      exportedAt: new Date().toISOString(),
+      conflicts: syncConflicts,
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `ExpenseNest_sync_recovery_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
 
   // Logout
   const handleLogout = async () => {
@@ -859,6 +1013,10 @@ export default function AuthenticatedApp() {
           ☁ {syncStatus}
         </span>
 
+        {syncConflicts.length > 0 && <button className="en-recovery-button" onClick={downloadSyncRecovery}>
+          Download recovery copy ({syncConflicts.length})
+        </button>}
+
         <button onClick={handleLogout}>
           Logout
         </button>
@@ -887,6 +1045,11 @@ export default function AuthenticatedApp() {
           background: transparent;
           color: white;
           cursor: pointer;
+        }
+
+        .en-cloud-bar .en-recovery-button {
+          border-color: rgba(240, 187, 112, .42);
+          color: #f4d39c;
         }
       `}</style>
     </>

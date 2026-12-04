@@ -16,7 +16,7 @@ begin
   end if;
 end;
 $migration$;
-
+ 
 -- Keep one privacy-safe app-activity record per signed-in account per local day.
 create table if not exists public.account_activity_days (
   user_id uuid not null references auth.users (id) on delete cascade,

@@ -555,6 +555,33 @@ export default function App({ user }) {
   }
 
   useEffect(() => {
+    let refreshTimer = null;
+    const refreshFromSharedStorage = () => {
+      window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        setTransactions(getSavedTransactions());
+        setAccounts(getSavedAccounts());
+        setCustomCategories(getSavedCustomCategories());
+        setMonthlyBudgets(getSavedBudgets());
+        setCategoryBudgets(getSavedCategoryBudgets());
+        setRecurringRules(getSavedRecurringRules());
+        setGoals(getSavedGoals());
+      }, 60);
+    };
+    const handleStorage = (event) => {
+      if (event.key?.startsWith('expenseNest')) refreshFromSharedStorage();
+    };
+
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('expensenest:cloud-data-updated', refreshFromSharedStorage);
+    return () => {
+      window.clearTimeout(refreshTimer);
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('expensenest:cloud-data-updated', refreshFromSharedStorage);
+    };
+  }, []);
+
+  useEffect(() => {
     const currentUrl = new URL(window.location.href);
     const quickAction = currentUrl.searchParams.get('quickAction');
     const targetId = currentUrl.hash.slice(1);
@@ -1665,6 +1692,12 @@ export default function App({ user }) {
           <p className="eyebrow">PERSONAL FINANCE</p>
           <h1>Money, under control.</h1>
           <p>Track every rupee and make smarter everyday decisions.</p>
+          <div className="welcome-actions" role="group" aria-label="Quick actions">
+            <a className="welcome-action primary" href="#add-transaction" onClick={() => setActiveSection('add-transaction')}><Plus size={15} aria-hidden="true" /><span>Add transaction</span><ArrowRight size={14} aria-hidden="true" /></a>
+            <a className="welcome-action" href="#budget" onClick={() => setActiveSection('budget')}><PiggyBank size={15} aria-hidden="true" /><span>Budget</span></a>
+            <a className="welcome-action" href="#transactions" onClick={() => setActiveSection('transactions')}><History size={15} aria-hidden="true" /><span>Transactions</span></a>
+            <a className="welcome-action" href="#analytics" onClick={() => setActiveSection('analytics')}><PieChart size={15} aria-hidden="true" /><span>Analytics</span></a>
+          </div>
         </div>
         <label className="month-picker">
           <span className="month-label"><CalendarDays size={13} aria-hidden="true" /> VIEWING MONTH</span>

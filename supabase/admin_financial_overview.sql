@@ -19,4 +19,4 @@ drop function if exists public.admin_finance_date(text);
 
 commit;
 
-notify pgrst, 'reload schema';
+notify pgrst, 'reload schema'; 

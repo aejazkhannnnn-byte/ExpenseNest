@@ -55,6 +55,7 @@ export default function FamilySharing({ user, currency, onActivity }) {
   );
 
   const [editingTransactionId, setEditingTransactionId] = useState(null);
+  const [editingTransactionRevision, setEditingTransactionRevision] = useState(1);
   const [editAmount, setEditAmount] = useState('');
   const [editType, setEditType] = useState('expense');
   const [editCategory, setEditCategory] = useState('');
@@ -194,6 +195,30 @@ export default function FamilySharing({ user, currency, onActivity }) {
       setTransactions([]);
     }
   }, [selectedFamily, loadMembers, loadTransactions]);
+
+  useEffect(() => {
+    const familyId = selectedFamily?.id;
+    if (!familyId) return undefined;
+
+    let refreshTimer = null;
+    const channel = supabase
+      .channel(`family-transactions-${familyId}`)
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'family_transactions',
+        filter: `family_id=eq.${familyId}`,
+      }, () => {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = window.setTimeout(() => loadTransactions(familyId), 140);
+      })
+      .subscribe();
+
+    return () => {
+      window.clearTimeout(refreshTimer);
+      void supabase.removeChannel(channel);
+    };
+  }, [selectedFamily?.id, loadTransactions]);
 
   async function createFamily(e) {
     e.preventDefault();
@@ -437,6 +462,7 @@ export default function FamilySharing({ user, currency, onActivity }) {
     setError('');
     setMessage('');
     setEditingTransactionId(item.id);
+    setEditingTransactionRevision(Number(item.revision) || 1);
     setEditAmount(String(item.amount));
     setEditType(item.type);
     setEditCategory(item.category || '');
@@ -446,6 +472,7 @@ export default function FamilySharing({ user, currency, onActivity }) {
 
   function cancelEditing() {
     setEditingTransactionId(null);
+    setEditingTransactionRevision(1);
     setEditAmount('');
     setEditType('expense');
     setEditCategory('');
@@ -485,11 +512,13 @@ export default function FamilySharing({ user, currency, onActivity }) {
         })
         .eq('id', editingTransactionId)
         .eq('created_by', user.id)
+        .eq('revision', editingTransactionRevision)
         .select();
 
       if (updateError) throw updateError;
       if (!data || data.length === 0) {
-        throw new Error('Update not allowed. You can edit only your own transaction.');
+        await loadTransactions(selectedFamily.id);
+        throw new Error('This transaction changed on another device. The latest version has been loaded; review it and try again.');
       }
 
       cancelEditing();
@@ -515,16 +544,20 @@ export default function FamilySharing({ user, currency, onActivity }) {
     setMessage('');
 
     try {
+      const transactionToDelete = transactions.find((item) => item.id === transactionId);
+      if (!transactionToDelete) throw new Error('This transaction is no longer available. Refresh the family activity and try again.');
       const { data, error: deleteError } = await supabase
         .from('family_transactions')
         .delete()
         .eq('id', transactionId)
         .eq('created_by', user.id)
+        .eq('revision', Number(transactionToDelete.revision) || 1)
         .select();
 
       if (deleteError) throw deleteError;
       if (!data || data.length === 0) {
-        throw new Error('You can delete only your own transaction.');
+        await loadTransactions(selectedFamily.id);
+        throw new Error('This transaction changed on another device or is no longer available. The latest version has been loaded.');
       }
 
       setMessage('Transaction deleted successfully!');
